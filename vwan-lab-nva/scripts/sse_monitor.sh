@@ -3,7 +3,10 @@
 # SSE monitor — IPsec tunnel health monitor for the Netskope BWAN gateway.
 #
 # Controls advertisement of 0.0.0.0/0 to the vhub router peers based on tunnel
-# health, and keeps the static route to the vhub prefix installed.
+# health, and keeps the static route to the vhub prefix installed. The default
+# route is sourced by "neighbor <peer> default-originate", which this script adds
+# (tunnels up) and removes (tunnels down). route-map set-med-peer deny 5 blocks
+# the redistributed kernel default so default-originate is the only source.
 #
 # Upgrade survival: everything this script needs lives in /infroot/sse_monitor/
 # (the only partition that survives a BWAN rootfs upgrade). It is started by the
@@ -21,10 +24,13 @@ ADVERTISE_FILE=$BASE_DIR/frrcmds-advertise-default.json
 RETRACT_FILE=$BASE_DIR/frrcmds-retract-default.json
 BLOCK_REDIST_FILE=$BASE_DIR/frrcmds-block-default-redistribute.json
 
-# Site parameters written by Terraform (run_command.tf): VHUB_PREFIX, LAN_GW, LAN_IP
+# Site parameters written by Terraform (run_command.tf): VHUB_PREFIX, LAN_GW, LAN_IP,
+# BGP_PEER1, BGP_PEER2 (the vhub router IPs that default-originate is applied to)
 VHUB_PREFIX=""
 LAN_GW=""
 LAN_IP=""
+BGP_PEER1=""
+BGP_PEER2=""
 if [ -f "$BASE_DIR/monitor.env" ]; then
   # shellcheck disable=SC1091
   . "$BASE_DIR/monitor.env"
@@ -75,25 +81,36 @@ ensure_vhub_route() {
   fi
 }
 
-# Read the real state of the outbound filter from FRR instead of trusting the
-# remembered flag. Fail-closed design: frrcmds-user.json carries the deny rule,
-# so anything that re-applies that file puts the deny back behind our back.
-#   returns 0 = deny present (default route withheld)
-#           1 = deny absent  (default route advertised)
-#           2 = unknown      (vtysh failed or output not recognised)
-deny_state() {
-  local cfg
-  cfg=$(docker exec $CONTAINER_NAME vtysh -c 'show running-config' 2>/dev/null)
-  if ! echo "$cfg" | grep -q '^route-map set-med-peer permit 10'; then
+# Read the real state of default-originate from FRR instead of trusting the
+# remembered flag. frrcmds-user.json does not carry default-originate, so anything
+# that re-applies that file (container restart, config re-run) removes it behind
+# our back.
+#   returns 0 = default-originate present on both peers (default route advertised)
+#           1 = absent on both peers                    (default route withheld)
+#           2 = unknown or partial (peers unset, vtysh failed, output not recognised)
+originate_state() {
+  local cfg peer found=0
+  if [ -z "$BGP_PEER1" ] || [ -z "$BGP_PEER2" ]; then
     return 2
   fi
-  if echo "$cfg" | grep -q '^route-map set-med-peer deny 5'; then
-    return 0
+  cfg=$(docker exec $CONTAINER_NAME vtysh -c 'show running-config' 2>/dev/null)
+  if ! echo "$cfg" | grep -q '^router bgp'; then
+    return 2
   fi
-  return 1
+  for peer in "$BGP_PEER1" "$BGP_PEER2"; do
+    if echo "$cfg" | grep -Fq "neighbor $peer default-originate"; then
+      found=$((found + 1))
+    fi
+  done
+  if [ "$found" -eq 2 ]; then
+    return 0
+  elif [ "$found" -eq 0 ]; then
+    return 1
+  fi
+  return 2
 }
 
-state_check_ok=0  # 1 once deny_state has been proven to detect the deny rule
+state_check_ok=0  # 1 once originate_state has been proven to detect default-originate after an advertise
 
 log "Process $$: Starting SSE Monitor for $CONTAINER_NAME..."
 
@@ -132,8 +149,10 @@ do
     # A container start can flush the vhub route — re-assert it before BGP needs it.
     ensure_vhub_route
 
-    # Block redistributed 0.0.0.0/0 from leaking to the vhub router peers via
-    # set-med-peer until the first tunnel check passes.
+    # Block the redistributed kernel 0.0.0.0/0 from leaving through set-med-peer.
+    # default-originate (applied when tunnels are up) is the only intended source
+    # of the default route. A container start removes both this rule and
+    # default-originate, so it is re-applied here after every start.
     if [ -f "$BLOCK_REDIST_FILE" ]; then
       log "Applying route-map deny for redistributed default route..."
       docker cp $BLOCK_REDIST_FILE $CONTAINER_NAME:/tmp/frrcmds-block-default-redistribute.json >> "$LOG_FILE" 2>&1
@@ -144,17 +163,9 @@ do
       fi
     fi
 
-    # Self-test the state check: the deny rule must be present right now (it is
-    # in frrcmds-user.json and was just re-applied above). If deny_state cannot
-    # see it, its output parsing does not fit this FRR version — fall back to
-    # the remembered flag rather than act on a wrong reading.
-    deny_state
-    if [ $? -eq 0 ]; then
-      state_check_ok=1
-    else
-      state_check_ok=0
-      log "WARNING: Could not confirm deny rule in FRR running-config. Live state check disabled; using remembered state."
-    fi
+    # The live state check is only trusted after it has seen default-originate
+    # present once (see the advertise step below).
+    state_check_ok=0
 
     # Start in retracted state so the monitor always pushes the advertise config
     # when tunnels are up. This handles both fresh boots and container restarts.
@@ -180,14 +191,23 @@ do
 
   # Reconcile the remembered flag with what FRR actually has configured.
   if [ "$state_check_ok" -eq 1 ]; then
-    deny_state
+    originate_state
     actual=$?
-    if [ "$actual" -eq 0 ] && [ "$retracted" -eq 0 ]; then
-      log "DRIFT: deny rule is back in FRR (config re-applied?). Marking route as retracted."
+    if [ "$actual" -eq 1 ] && [ "$retracted" -eq 0 ]; then
+      log "DRIFT: default-originate is gone from FRR (config re-applied?). Marking route as retracted."
       retracted=1
-    elif [ "$actual" -eq 1 ] && [ "$retracted" -eq 1 ]; then
-      log "DRIFT: deny rule missing from FRR while route should be retracted. Marking route as advertised."
+    elif [ "$actual" -eq 0 ] && [ "$retracted" -eq 1 ]; then
+      log "DRIFT: default-originate is present in FRR while route should be retracted. Marking route as advertised."
       retracted=0
+    elif [ "$actual" -eq 2 ]; then
+      # Partial (one peer only) or unreadable: force the action that fixes it.
+      if [ "$sse_tunnel_count" -eq 0 ]; then
+        log "WARNING: default-originate state unclear; tunnels down, forcing retract."
+        retracted=0
+      else
+        log "WARNING: default-originate state unclear; tunnels up, forcing advertise."
+        retracted=1
+      fi
     fi
   fi
 
@@ -222,6 +242,14 @@ do
       if docker exec $CONTAINER_NAME /opt/infiot/bin/gencfg -run-frr-cmds /tmp/frrcmds-advertise-default.json >> "$LOG_FILE" 2>&1; then
         retracted=0
         log "SUCCESS: Route Advertised."
+        # Prove the live state check: default-originate must now be visible.
+        originate_state
+        if [ $? -eq 0 ]; then
+          state_check_ok=1
+        else
+          state_check_ok=0
+          log "WARNING: Could not confirm default-originate in FRR running-config. Live state check disabled; using remembered state."
+        fi
       else
         log "ERROR: Failed to advertise route."
       fi

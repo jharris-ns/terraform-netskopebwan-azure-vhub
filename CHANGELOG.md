@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-02 — Root-level Terraform removed
+
+The repository root still held the earlier Azure Route Server deployment (`interfaces.tf`, `locals.tf`, `nsg_config.tf`, `output.tf`, `provider.tf`, `run_command.tf`, `variables.tf`, `versions.tf`, `vm.tf`, `vnet.tf`, `example.tfvars` and `scripts/`). Its local state was empty (serial 450, no resources) when the files were removed. All Terraform code is now in `vwan-lab/` (Phase 1) and `vwan-lab-nva/` (Phase 2); the removed files remain in git history. The gitignored local files in the root (`terraform.tfvars`, `terraform.tfstate`, `terraform.tfstate.backup`, `.terraform/`, `.terraform.lock.hcl`) were left in place. `README.md` and `CLAUDE.md` updated.
+
+Added `vwan-lab/scripts/browse.sh`, a curl-based traffic generator for the spoke test VMs (8 URLs, 20-second interval), based on the sample script in `docs/Steering-reference.pdf`. It is not deployed by Terraform.
+
 ## 2026-11-25 — Live verification on two upgraded gateways
 
 Read-only checks on `vm-ntsk-gw-1` and `vm-ntsk-gw-2` (built from 6.3.371, then upgraded from the console). Raw output is in `docs/verification/`.

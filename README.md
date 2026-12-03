@@ -35,7 +35,7 @@ The `set-med-peer` outbound route-map had no `match` clause and re-advertised sp
 
 ## What This Project Does
 
-Two Terraform workspaces, applied in order:
+Two Terraform workspaces, applied in order. All Terraform code lives in these two folders; the repository root holds only documentation.
 
 **Phase 1 — `vwan-lab/`**
 - Creates a resource group, a Standard Virtual WAN and one virtual hub
@@ -108,7 +108,7 @@ See [docs/QUICKSTART.md](docs/QUICKSTART.md) for a step-by-step walkthrough with
 
 - **Terraform** >= 1.3 with providers: `azurerm ~> 3.0`, `netskopebwan 0.0.2`, `null ~> 3.0`, `time ~> 0.7`
 - **Azure CLI** (`az`) installed and authenticated (`az login`) — also used by the Run Command provisioners
-- **`jq`** — required by `scripts/azure_run_command.sh`
+- **`jq`** — required by `vwan-lab-nva/scripts/azure_run_command.sh`
 - **Azure subscription** with Contributor at subscription or resource group scope (see [docs/RBAC_PERMISSIONS.md](docs/RBAC_PERMISSIONS.md))
 - **Netskope SD-WAN tenant** with tenant URL and a REST API token
 - **Netskope gateway policy** created in the SD-WAN portal before deploying (Phase 2 references it by name)

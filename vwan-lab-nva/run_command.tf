@@ -44,7 +44,7 @@ resource "null_resource" "bgp_config" {
     vhub_prefix      = local.run_configs[each.key].vhub_prefix
     activation_token = local.run_configs[each.key].activation_token
     tenant_uri       = local.run_configs[each.key].tenant_uri
-    frr_policy       = "fail-closed-v3" # bump to force a re-run when the FRR config below changes
+    frr_policy       = "default-originate-v1" # bump to force a re-run when the FRR config below changes
   }
 
   provisioner "local-exec" {
@@ -103,9 +103,7 @@ cat > /infroot/workdir/frrcmds-user.json << 'FRREOF'
         "match ip address prefix-list default",
         "route-map set-med-peer permit 10",
         "match ip address prefix-list default",
-        "set metric __BGP_METRIC__",
-        "route-map set-med-peer deny 5",
-        "match ip address prefix-list default"
+        "set metric __BGP_METRIC__"
       ]
     },
     {
@@ -233,6 +231,7 @@ resource "null_resource" "sse_monitor" {
     vhub_prefix = local.run_configs[each.key].vhub_prefix
     script_hash = filesha256("${path.module}/scripts/sse_monitor.sh")
     launcher    = "nsenter-v2" # bump to force a re-deploy when the launcher command below changes
+    frr_cmds    = "default-originate-v1" # bump to force a re-deploy when the FRR JSON files below change
   }
 
   # Upgrade survival: a BWAN rootfs upgrade replaces / (so /root and /etc are
@@ -262,6 +261,8 @@ resource "null_resource" "sse_monitor" {
 VHUB_PREFIX="$VHUB_PREFIX"
 LAN_GW="$LAN_GW"
 LAN_IP="$LAN_IP"
+BGP_PEER1="$BGP_PEER1"
+BGP_PEER2="$BGP_PEER2"
 ENVEOF
 
       cat > "$SSEDIR/infroot/sse_monitor/frrcmds-block-default-redistribute.json" << 'BLKEOF'
@@ -278,27 +279,33 @@ ENVEOF
 }
 BLKEOF
 
-      cat > "$SSEDIR/infroot/sse_monitor/frrcmds-advertise-default.json" << 'ADVEOF'
+      # Unquoted delimiters below: $BGP_ASN / $BGP_PEER1 / $BGP_PEER2 expand locally.
+      cat > "$SSEDIR/infroot/sse_monitor/frrcmds-advertise-default.json" << ADVEOF
 {
   "frrCmdSets": [
     {
       "frrCmds": [
         "conf t",
-        "no route-map set-med-peer deny 5"
+        "router bgp $BGP_ASN",
+        "address-family ipv4 unicast",
+        "neighbor $BGP_PEER1 default-originate",
+        "neighbor $BGP_PEER2 default-originate"
       ]
     }
   ]
 }
 ADVEOF
 
-      cat > "$SSEDIR/infroot/sse_monitor/frrcmds-retract-default.json" << 'RETEOF'
+      cat > "$SSEDIR/infroot/sse_monitor/frrcmds-retract-default.json" << RETEOF
 {
   "frrCmdSets": [
     {
       "frrCmds": [
         "conf t",
-        "route-map set-med-peer deny 5",
-        "match ip address prefix-list default"
+        "router bgp $BGP_ASN",
+        "address-family ipv4 unicast",
+        "no neighbor $BGP_PEER1 default-originate",
+        "no neighbor $BGP_PEER2 default-originate"
       ]
     }
   ]
