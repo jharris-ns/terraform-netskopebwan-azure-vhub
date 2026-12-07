@@ -151,8 +151,10 @@ do
 
     # Block the redistributed kernel 0.0.0.0/0 from leaving through set-med-peer.
     # default-originate (applied when tunnels are up) is the only intended source
-    # of the default route. A container start removes both this rule and
-    # default-originate, so it is re-applied here after every start.
+    # of the default route. frrcmds-user.json now carries the same deny 5, so it
+    # is already present after a container start; re-applying it here is a
+    # harmless safety net for gateways still running an older frrcmds-user.json.
+    # A container start does remove default-originate.
     if [ -f "$BLOCK_REDIST_FILE" ]; then
       log "Applying route-map deny for redistributed default route..."
       docker cp $BLOCK_REDIST_FILE $CONTAINER_NAME:/tmp/frrcmds-block-default-redistribute.json >> "$LOG_FILE" 2>&1
@@ -182,7 +184,7 @@ do
   # --------------------------------
 
   # Get tunnel count safely
-  sse_tunnel_count=$(docker exec $CONTAINER_NAME ikectl show sa 2>/dev/null | grep ESTABLISHED | grep "@infiot.com" | wc -l)
+  sse_tunnel_count=$(docker exec $CONTAINER_NAME ikectl show sa 2>/dev/null | grep ESTABLISHED | grep -v "@infiot.com" | wc -l)
 
   # Safety check: if variable is empty, treat as 0
   if [ -z "$sse_tunnel_count" ]; then sse_tunnel_count=0; fi

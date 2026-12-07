@@ -2,7 +2,7 @@
 
 This document describes how the Terraform code is structured. It is intended for readers who need to change the code, not only run it. This is the most technical document in `docs/`. If you are deploying or operating the project and not editing it, you do not need this document; start with the [Deployment Guide](DEPLOYMENT_GUIDE.md) or [Operations](OPERATIONS.md).
 
-File and resource names refer to `vwan-lab-nva/` (Phase 2) unless stated otherwise.
+File and resource names refer to `netskope-bwan-gw/` (Phase 2) unless stated otherwise.
 
 ## Orientation
 
@@ -94,9 +94,9 @@ nva_bgp_peers = merge([
 
 Phase 2 takes the hub ID and router IPs as plain variables rather than reading Phase 1 state. This keeps the workspaces independent (Phase 1 can be a long-lived lab while Phase 2 is destroyed and rebuilt) at the cost of a manual copy step. A `terraform_remote_state` alternative is outlined in [State Management](STATE_MANAGEMENT.md#optional-read-phase-1-outputs-automatically).
 
-### Phase 1 Spoke Map (`vwan-lab/locals.tf`)
+### Phase 1 Spoke Map (`azure-vwan-hub/locals.tf`)
 
-Phase 1 uses the same pattern with a manually written `local.spokes` map (`spoke1`, `spoke2`) holding all per-spoke names and CIDRs. VNets, subnets, hub connections, NSGs, NICs, public IPs and VMs all `for_each` over it; a third test spoke would be a new entry in the map.
+Phase 1 uses the same pattern with a manually written `local.spokes` map (`spoke1`, `spoke2`) holding all per-spoke names and CIDRs. VNets, subnets, hub connections, NSGs, NICs and VMs all `for_each` over it (the test VMs have no public IP); a third test spoke would be a new entry in the map.
 
 ## Provider Internals
 
@@ -154,7 +154,7 @@ One script per gateway:
 1. **Activate** — `infhostd activate -uri $TENANT_URI -token $TOKEN`; a failure is tolerated (already activated), then 30s wait
 2. **Write FRR config** — `/infroot/workdir/frrcmds-user.json` (see below)
 3. **Networking** — detect the LAN interface by matching its private IP; `ip route replace $VHUB_PREFIX via $LAN_GW dev $LAN_INTF`; restart `infhost` service and container; wait 15s; re-add the route in the main table and table 101
-4. **Verify** — wait for `infiot_spoke` (12 × 10s), wait 30s for FRR, check that the first hub peer appears in `show bgp summary`; exits 0 with a warning if not
+4. **Verify** — wait for `infiot_spoke` (12 × 10s), wait 30s for FRR, check that the first hub peer appears in `show bgp summary`. If it does not, the script restarts the container once more, waits 60s and checks again; if the peer is still missing it exits 0 with a warning
 
 The LAN interface name is detected at run time (`ip -o addr show | awk ...`) rather than hard-coded.
 
@@ -163,13 +163,14 @@ The LAN interface name is detected at run time (`ip -o addr show | awk ...`) rat
 The JSON written in step 2 contains, in order:
 
 - `ip prefix-list default` permitting `0.0.0.0/0`
-- `route-map advertise permit 10` matching that prefix-list. The gateway's built-in FRR configuration uses `route-map advertise` to filter `redistribute kernel`, `redistribute connected` and `redistribute static` (built-in entries `permit 1` and `permit 2`). This added entry is what allows the default route to be redistributed into BGP, so it must stay (`docs/verification/08_frr_minimum_test.txt`, FRR 6.0.3)
-- **`route-map set-med-peer permit 10` with `match ip address prefix-list default` and `set metric <bgp_metric>`** — the `match` is what restricts outbound advertisement to the default route (see [CHANGELOG](../CHANGELOG.md)); then `route-map set-med-peer deny 5` matching the same prefix-list, which withholds the default route until the SSE monitor removes it (fail-closed)
-- `router bgp <gateway_bgp_asn>` with two hub neighbours: `remote-as 65515`, `disable-connected-check`, `ebgp-multihop 255`, `route-map set-med-peer out`
+- `route-map advertise permit 10` matching that prefix-list. The gateway's built-in FRR configuration uses `route-map advertise` to filter `redistribute kernel`, `redistribute connected` and `redistribute static` (built-in entries `permit 1` and `permit 2`). This added entry is what allows the default route to be redistributed into BGP, so it must stay
+- **`route-map set-med-peer deny 5` with `match ip address prefix-list default`** — blocks the gateway's own redistributed kernel default from the hub peers. It is persistent, so it is in place from the moment FRR loads the file
+- **`route-map set-med-peer permit 10` with `match ip address prefix-list default` and `set metric <bgp_metric>`** — the `match` restricts outbound advertisement to the default route only
+- `router bgp <gateway_bgp_asn>` with two hub neighbours: `remote-as 65515`, `disable-connected-check`, `ebgp-multihop 255`, `route-map set-med-peer out`; no `default-originate` lines — the SSE monitor adds those dynamically
 
-The file is additive: its commands run on top of the gateway's built-in FRR configuration (FRR 6.0.3) and do not replace it. Earlier versions also added `To-Ctrlr-1..4 deny 5` entries to keep the default route away from the Netskope controller peers. These were removed on 2026-11-25, so the gateway now also advertises `0.0.0.0/0` to the two `169.254.0.x` controller peers (`docs/verification/08_frr_minimum_test.txt`).
+The file is additive: its commands run on top of the gateway's built-in FRR configuration (FRR 6.0.3) and do not replace it. It does not add entries to the `To-Ctrlr-*` route-maps, so the gateway also advertises `0.0.0.0/0` to the two `169.254.0.x` controller peers.
 
-`default-originate` is not used. Default route advertisement is controlled by the SSE monitor through a deny clause on `set-med-peer` (below).
+Default route advertisement is controlled by the SSE monitor using `neighbor <peer> default-originate` (below). The `deny 5` clause on `set-med-peer` is written by `null_resource.bgp_config` (since `frr_policy = "default-originate-v2"`). The monitor also re-applies it after each container start via `frrcmds-block-default-redistribute.json`, which is now only a safety net.
 
 ### Helper Script
 
@@ -219,15 +220,23 @@ The SSE monitor is a health-checking daemon on each gateway that prevents blackh
 ```
 
 1. **Container check** — reads `docker inspect` `StartedAt` for `infiot_spoke`; if down, waits 10s and retries
-2. **Restart detection** — a changed `StartedAt` triggers a 30s stabilization wait, applies `frrcmds-block-default-redistribute.json`, and resets state to *retracted*
-3. **Poll loop** (every 10s) — counts `ESTABLISHED` entries matching `@infiot.com` in `ikectl show sa`; 0 tunnels while advertised → retract; ≥ 1 while retracted → advertise
+2. **Restart detection** — a changed `StartedAt` (this includes the monitor's first loop) triggers a 30s stabilization wait, re-adds the vhub route, applies `frrcmds-block-default-redistribute.json`, disables the live state check until the next successful advertise, and resets state to *retracted*
+3. **Poll loop** (every 10s) — counts `ESTABLISHED` entries in `ikectl show sa` that do **not** match `@infiot.com`; 0 tunnels while advertised → retract; ≥ 1 while retracted → advertise
 4. Transitions are idempotent — FRR is only reconfigured on a state change
+
+**Tunnel count.** The line in `sse_monitor.sh` is:
+
+```sh
+sse_tunnel_count=$(docker exec $CONTAINER_NAME ikectl show sa 2>/dev/null | grep ESTABLISHED | grep -v "@infiot.com" | wc -l)
+```
+
+`@infiot.com` entries are the control associations to the Netskope controller and are always established, so they must be excluded. A count that included them would never reach 0 on a gateway whose data-plane tunnels are down. What remains are the data-plane (IPv4-type) IKE associations. `wc -l` is used because it always prints exactly one number. The comparison `[ "$sse_tunnel_count" -eq 0 ]` is an integer test, so the variable must hold a single number: the variant `grep -cv "@infiot.com" || echo 0` prints `0` twice when no tunnel is up (`grep -c` prints `0` and exits 1, so `|| echo 0` appends a second line), the test fails with `Illegal number: 0\n0` and the retract branch is never taken. Do not reintroduce `|| echo 0` here.
 
 ### FRR JSON Files
 
-The monitor copies a JSON file into the container with `docker cp` and applies it with `/opt/infiot/bin/gencfg -run-frr-cmds`. The default route is toggled by adding or removing a deny clause ahead of the permit on the outbound route-map:
+The monitor copies a JSON file into the container with `docker cp` and applies it with `/opt/infiot/bin/gencfg -run-frr-cmds`. The default route is toggled by adding or removing `default-originate` on both hub peers:
 
-**`frrcmds-block-default-redistribute.json`** and **`frrcmds-retract-default.json`** (identical content):
+**`frrcmds-block-default-redistribute.json`** (applied once after each container start):
 
 ```json
 { "frrCmdSets": [{ "frrCmds": [
@@ -237,24 +246,62 @@ The monitor copies a JSON file into the container with `docker cp` and applies i
 ] }] }
 ```
 
-**`frrcmds-advertise-default.json`**:
+This blocks the redistributed kernel default from the hub peers, so that `default-originate` is the only source of the default route. `frrcmds-user.json` already contains the same entry, so this step changes nothing on a gateway with the current BGP configuration. It is kept as a safety net for a gateway that still has an older `frrcmds-user.json`.
+
+**`frrcmds-advertise-default.json`** (tunnels up → advertise):
 
 ```json
 { "frrCmdSets": [{ "frrCmds": [
   "conf t",
-  "no route-map set-med-peer deny 5"
+  "router bgp <BGP_ASN>",
+  "address-family ipv4 unicast",
+  "neighbor <BGP_PEER1> default-originate",
+  "neighbor <BGP_PEER2> default-originate"
 ] }] }
 ```
 
-**Fail-closed:** the same `deny 5` rule is also written into `frrcmds-user.json` by `null_resource.bgp_config`, so FRR loads it at every container start and the default route is withheld unless the monitor is running and has seen a tunnel up. If the monitor is missing, `0.0.0.0/0` is not advertised. Each loop the monitor reads `show running-config` and reconciles its remembered state with whether the deny rule is actually present (logged as `DRIFT`); if it cannot recognise the output it logs a `WARNING` and falls back to remembered state. The block file is still applied once after each container start, which covers gateways whose `frrcmds-user.json` predates this change. (This differs from the AWS project, which toggles `default-originate` per neighbour.)
+**`frrcmds-retract-default.json`** (tunnels down → retract):
 
-> **Note**: Comments in `sse_monitor.sh` refer to "TGW peers" — carried over from the AWS project; they apply to the hub router peers here.
+```json
+{ "frrCmdSets": [{ "frrCmds": [
+  "conf t",
+  "router bgp <BGP_ASN>",
+  "address-family ipv4 unicast",
+  "no neighbor <BGP_PEER1> default-originate",
+  "no neighbor <BGP_PEER2> default-originate"
+] }] }
+```
+
+**Fail-closed.** `frrcmds-user.json` carries `deny 5` but no `default-originate`, so a container start keeps the first and removes the second. Two consequences follow:
+
+- After each container start nothing is advertised to the hub until the monitor has waited 30 seconds and found a tunnel up.
+- If the monitor is not running, no default route is advertised.
+
+**Live state check (`originate_state()`).** The function reads `show running-config` and looks for `neighbor <peer> default-originate` on `BGP_PEER1` and `BGP_PEER2`:
+
+| Return | Meaning | Monitor action |
+|---|---|---|
+| 0 | Present on both peers | If the remembered state is *retracted*: log `DRIFT`, mark as advertised |
+| 1 | Absent on both peers | If the remembered state is *advertised*: log `DRIFT`, mark as retracted |
+| 2 | Partial, or the config could not be read | Log `WARNING` and force the action that matches the tunnel state |
+
+The check runs on each loop only after it has been proven: immediately after a successful advertise the monitor calls it once, and enables it only if it returns 0. Otherwise the monitor logs a warning and relies on its remembered state.
+
+**Behaviour on FRR 6.0.3:**
+
+- `deny 5` does not block the originated default, because FRR does not apply the outbound route-map to a `default-originate` route. `show ip bgp neighbors <hub-peer> advertised-routes` reports it as the header line `Originating default network 0.0.0.0/0` with an empty table.
+- After a container restart no default is advertised until the monitor logs `SUCCESS: Route Advertised.`, typically 35–40 seconds after the restart. `default-originate` is absent until then, and `deny 5` blocks the redistributed kernel default.
+- With the monitor stopped, `default-originate` stays absent after a container restart and the hub receives no `0.0.0.0/0` from the gateway.
+- Tunnels at 0: the monitor logs `Tunnel Count=0`, `ACTION: Tunnels Down. Retracting default route...` and `SUCCESS: Route Retracted.` on its next 10 s loop. Tunnels restored: `ACTION: Tunnels Up. Re-advertising default route...` and `SUCCESS: Route Advertised.`
+- Console upgrade: no Terraform run is needed. The launcher container stays bound to the pre-upgrade image.
+
+**Limitations:** this configuration does not control the MED on the originated route, and spoke behaviour while no gateway advertises a default depends on the Azure spoke configuration.
 
 ### Deployment (`null_resource.sse_monitor`)
 
 `run_command.tf` builds a base64-encoded tar archive locally and sends it in one Run Command script:
 
-1. **Local build** — temp directory mirroring the target filesystem: `/infroot/sse_monitor/sse_monitor.sh`, the three `frrcmds-*.json` files (generated inline) and `monitor.env` (`VHUB_PREFIX`, `LAN_GW`, `LAN_IP`)
+1. **Local build** — temp directory mirroring the target filesystem: `/infroot/sse_monitor/sse_monitor.sh`, the three `frrcmds-*.json` files (generated inline) and `monitor.env` (`VHUB_PREFIX`, `LAN_GW`, `LAN_IP`, `BGP_PEER1`, `BGP_PEER2`)
 2. **Tar + base64** — `tar czf - infroot | base64`
 3. **Substitute payload** — `python3` replaces `__PAYLOAD__` (too large for `sed`), so `python3` is needed locally
 4. **Remove legacy deployment** — on the VM: disable/stop the old `sse_monitor` systemd unit, delete the unit, the logrotate file and `/root/sse_monitor/`
@@ -263,7 +310,7 @@ The monitor copies a JSON file into the container with `docker cp` and applies i
 
 `--no-overwrite-dir` stops tar from resetting permissions on existing directories. The earlier deployment extracted files under `/root`, where this mattered for `sshd`; the current payload contains only `/infroot/sse_monitor/`.
 
-`null_resource.sse_monitor` depends on `null_resource.bgp_config`. Its triggers are VM name, ASN, both peers, LAN IP, LAN gateway, vhub prefix, `filesha256("scripts/sse_monitor.sh")` and a `launcher` version string — bump `launcher` after changing the `docker run` command.
+`null_resource.sse_monitor` depends on `null_resource.bgp_config`. Its triggers are VM name, ASN, both peers, LAN IP, LAN gateway, vhub prefix, `filesha256("scripts/sse_monitor.sh")` and two version strings: `launcher` (bump it after changing the `docker run` command) and `frr_cmds` (bump it after changing the three FRR JSON files).
 
 ### Launcher Container and Log Rotation
 
@@ -282,17 +329,17 @@ docker run -d --name sse_monitor --restart unless-stopped \
 
 The script re-asserts the vhub route (main table and table 101) every 10 s loop and after each container start, and rotates `/var/log/sse_monitor.log` to `.1` at 100 MB itself — there is no logrotate file.
 
-Validated 2026-11-24 through `infhostd restart-container`, a VM reboot and a console upgrade from the 6.3.371 image to R6.3.406 (`docs/post_upgrade_results.txt`). Validated again on 2026-11-25 with the fail-closed configuration on two upgraded gateways (`docs/verification/`): launcher and monitor running, hub route present, only `0.0.0.0/0` advertised to the hub, no warnings in the monitor log. On both gateways the pre-upgrade image (1.53 GB) was still on disk, held by the launcher.
+The launcher and the monitor survive `infhostd restart-container`, a VM reboot and a console upgrade (6.3.371 image to R6.3.406). After an upgrade both containers are up, the hub route is present via `eth1`, the hub and overlay peers are Established, `default-originate` is on both hub peers and `deny 5` is present. `docker ps` shows `sse_monitor` on the pre-upgrade image hash and `infiot_spoke` on `infiot_image:latest`, as described above.
 
 ## User-Data and Cloud-Init
 
-`scripts/user-data.sh` is a cloud-config document rendered with `templatefile()` into `custom_data` in `vm.tf`. It is intended to set the gateway console password, provide the tenant URL and activation token, and pin the IMDS route. On the tested image the password and the `runcmd` steps are not applied (see Gateway Boot Process, Phase 2). No agent install is needed — the Azure VM Agent is pre-installed.
+`scripts/user-data.sh` is a cloud-config document rendered with `templatefile()` into `custom_data` in `vm.tf`. It is intended to set the gateway console password, provide the tenant URL and activation token, and pin the IMDS route. On the tested image the password and the `runcmd` steps are not applied (see Gateway Boot Process, Stage 2). Activation does not depend on cloud-init: `null_resource.bgp_config` runs `infhostd activate` with the same tenant URL and token. No agent install is needed — the Azure VM Agent is pre-installed.
 
 `custom_data` contains the gateway password and activation token; `lifecycle { ignore_changes = [custom_data] }` prevents a later token change from recreating the VM.
 
 ### IMDS Route Fix
 
-After activation the `infiot_spoke` container creates an overlay interface in `169.254.0.0/16`, whose connected route would capture `169.254.169.254` (Azure IMDS). Two fixes are defined. Only the portal route is effective at present, because the cloud-init `runcmd` does not run (see the known issue under Gateway Boot Process, Phase 2):
+After activation the `infiot_spoke` container creates an overlay interface in `169.254.0.0/16`, whose connected route would capture `169.254.169.254` (Azure IMDS). Two fixes are defined. Only the portal route is effective at present, because the cloud-init `runcmd` does not run (see the known issue under Gateway Boot Process, Stage 2):
 
 - **Cloud-init** — `ip route add 169.254.169.254/32 dev <primary-NIC>` plus a `networkd-dispatcher` hook for persistence. The primary NIC is found as link index 2 (`awk '/^2:/'`).
 - **Netskope portal** (`portal.tf`) — `netskopebwan_gateway_staticroute.metadata`: `169.254.169.254/32` via `GE1`, `install = true`, `advertise = true`.
@@ -301,9 +348,9 @@ The `/32` route always takes precedence by longest-prefix match.
 
 ## Gateway Boot Process
 
-This section documents the full startup sequence from VM creation to a healthy, steering-active gateway. Times are approximate and from `systemd-analyze blame` on a live deployment.
+This section documents the full startup sequence from VM creation to a healthy, steering-active gateway. Times are approximate and from `systemd-analyze blame` on a live deployment. The steps are called *stages* here so that they are not confused with the two Terraform deployment phases.
 
-### Phase 1 — Linux kernel + systemd (T+0 to ~T+10s)
+### Stage 1 — Linux kernel + systemd (T+0 to ~T+13s)
 
 | Time | Event |
 |---|---|
@@ -313,27 +360,27 @@ This section documents the full startup sequence from VM creation to a healthy, 
 | T+10s | `systemd-networkd-wait-online` unblocks (both NICs up) |
 | T+13s | `docker.service` active |
 
-### Phase 2 — Cloud-init (T+15s to ~T+50s)
+### Stage 2 — Cloud-init (T+15s to ~T+50s)
 
-cloud-init runs in four stages against the `DataSourceAzure [seed=IMDS]` datasource. Provisioning media is not present (the image boots from an Azure Marketplace disk, not a provisioning ISO), so cloud-init falls back to IMDS user-data only — this means **admin passwords set via cloud-config are silently ignored**. The activation token and tenant URI are carried in user-data and do apply.
+cloud-init runs in four steps against the `DataSourceAzure [seed=IMDS]` datasource. Provisioning media is not present (the image boots from an Azure Marketplace disk, not a provisioning ISO), so cloud-init falls back to IMDS user-data only — this means **passwords set via cloud-config are silently ignored**. `scripts/user-data.sh` also carries the activation token and tenant URI, but the known issue below indicates that cloud-init receives no user-data, so do not rely on them being applied here. The gateway is activated by `null_resource.bgp_config` (Stage 6).
 
-| Stage | Service | Duration | What it does |
+| Step | Service | Duration | What it does |
 |---|---|---|---|
 | local | `cloud-init-local.service` | ~15s | Reads datasource, discovers network config |
 | network | `cloud-init.service` | ~6s | Applies network, makes IMDS available |
-| config | `cloud-config.service` | ~2s | Sets password (not effective via IMDS path); writes activation token and tenant URI consumed by infhostd |
+| config | `cloud-config.service` | ~2s | Intended to set the password and pass the activation token and tenant URI to infhostd (not effective on the tested image) |
 | final | `cloud-final.service` | ~3s | Runs `runcmd` (see below) |
 
 **`runcmd` actions (from `scripts/user-data.sh`):**
 
-1. Pins the IMDS address to the primary NIC: `ip route add 169.254.169.254/32 dev eth0` — prevents the `169.254.0.0/16` overlay interface added later by infhostd from capturing metadata traffic.
+1. Pins the IMDS address to the primary NIC (link index 2): `ip route add 169.254.169.254/32 dev <primary-NIC>` — prevents the `169.254.0.0/16` overlay interface added later by infhostd from capturing metadata traffic.
 2. Writes `/etc/networkd-dispatcher/routable.d/50-imds-route` to re-apply the route on reboots (via the networkd-dispatcher hook).
 
-> **Known issue (2026-11-24, re-checked 2026-11-25):** these `runcmd` actions do not run. `cloud-init.log` shows `runcmd` skipped "because no applicable config is provided" and `/etc/networkd-dispatcher/routable.d/` is empty. `cloud-init query userdata` returns an empty first line on both gateways, so cloud-init appears to receive no user-data at all; the `custom_data` set in `vm.tf` is not reaching it. A possible fix, not yet tested, is to pass the same content through the VM's `user_data` argument. IMDS still resolves via the WAN interface. Evidence: `docs/boot_probe_results.txt`, `docs/canary_probe_results.txt`, `docs/verification/02_vm-ntsk-gw-1.txt`.
+> **Known issue:** these `runcmd` actions do not run. `cloud-init.log` shows `runcmd` skipped "because no applicable config is provided" and `/etc/networkd-dispatcher/routable.d/` is empty. `cloud-init query userdata` returns an empty first line, so cloud-init appears to receive no user-data at all; the `custom_data` set in `vm.tf` is not reaching it. A possible fix, not yet tested, is to pass the same content through the VM's `user_data` argument. IMDS still resolves via the WAN interface.
 
 > On the current deployment the IMDS route already exists as an Azure fabric-injected route (`proto 196`, `metric 20`) over `10.3.0.1`. The cloud-init route (`metric 0`) would take precedence if `runcmd` ran.
 
-### Phase 3 — infhost.service starts (~T+60s)
+### Stage 3 — infhost.service starts (~T+60s)
 
 `infhost.service` (`/lib/systemd/system/infhost.service`):
 
@@ -367,7 +414,7 @@ infhostd also:
 
 Two infhostd processes will be running: the main daemon (`/bin/infhostd`) and the stats collector (`/usr/bin/infhostd stats-collector`).
 
-### Phase 4 — Container start (~T+4 min)
+### Stage 4 — Container start (~T+4 min)
 
 infhostd starts the `infiot_spoke` Docker container from the image stored at `/infroot/infiot.tar` (loaded into the Docker store in `/infroot/docker/`). The container runs with host networking (`--hostnet`) so it can configure NICs and routes on the host network namespace directly.
 
@@ -388,7 +435,7 @@ Key processes inside `infiot_spoke`:
 
 The container mounts `/infroot/workdir/` as its working directory. This is where FRR reads `frrcmds-user.json` (the BGP configuration for this project) and where `gencfg` sockets live.
 
-### Phase 5 — Tunnel and BGP establishment (~T+4–8 min)
+### Stage 5 — Tunnel and BGP establishment (~T+4–8 min)
 
 After container start:
 
@@ -399,25 +446,27 @@ After container start:
 
 > BGP configuration (`frrcmds-user.json`) lives in `/infroot/workdir/` and **survives firmware upgrades**. The static route to the vhub prefix does not survive a reboot or upgrade; the SSE monitor re-adds it, after which the BGP sessions re-establish without Terraform intervention.
 
-### Phase 6 — Terraform Run Commands (one-time, post-VM-ready)
+### Stage 6 — Terraform Run Commands (one-time, post-VM-ready)
 
 These run from `null_resource` provisioners in `run_command.tf` and are not part of the normal boot sequence — they execute once at deploy time (or on `-replace`).
 
 **`null_resource.bgp_config`** (runs first):
 
 1. `infhostd activate -uri $TENANT_URI -token $TOKEN` — registers the gateway with the portal; tolerates failure if already activated; waits 30s.
-2. Writes `/infroot/workdir/frrcmds-user.json` with the BGP/FRR configuration (neighbor statements, route-maps, MED).
-3. Adds static route: `ip route replace $VHUB_PREFIX via $LAN_GW dev eth1` (main table + table 101).
+2. Writes `/infroot/workdir/frrcmds-user.json` with the BGP/FRR configuration (neighbor statements, route-maps, MED). The file contains `set-med-peer deny 5` and no `default-originate`.
+3. Adds static route: `ip route replace $VHUB_PREFIX via $LAN_GW dev <LAN-intf>` (main table; table 101 is added after the restart in step 4).
 4. `service infhost restart` + `infhostd restart-container`; waits 15s; re-adds routes.
-5. Polls until `infiot_spoke` is running (12 × 10s), waits 30s for FRR, verifies BGP neighbor `$BGP_PEER1` appears in `show bgp summary`.
+5. Polls until `infiot_spoke` is running (12 × 10s), waits 30s for FRR, verifies BGP neighbor `$BGP_PEER1` appears in `show bgp summary` (one further container restart and a 60s wait if it does not).
 
 **`null_resource.sse_monitor`** (runs after bgp_config):
 
 1. Removes any legacy systemd-based monitor (`/root/sse_monitor/`, unit, logrotate file).
 2. Deploys `/infroot/sse_monitor/sse_monitor.sh`, three `frrcmds-*.json` files and `monitor.env`.
-3. Re-creates the `sse_monitor` launcher container (`--restart unless-stopped`) and verifies it is running.
+3. Re-creates the `sse_monitor` launcher container (`--restart unless-stopped`) and verifies it is running; the script fails (exit 1) if it is not.
 
-### Phase 7 — Steady State
+Once the monitor starts, it waits 30 seconds and then adds `default-originate` if a tunnel is up (see [SSE Monitor](#sse-monitor)).
+
+### Stage 7 — Steady State
 
 After both Run Commands complete, the gateway is fully operational:
 
@@ -441,7 +490,7 @@ This mapping is the most important for operations. It determines what survives a
 | Container image | `/infroot/infiot.tar` / `/infroot/docker/` | Yes | New image written here during upgrade |
 | Runtime state (sockets, caches) | `/infroot/workdir/` | Yes | All runtime infhostd/container state |
 | Factory recovery image | `/infroot/backups/factory-swupdate.swu` | Yes | Baseline fallback |
-| SSE monitor script, FRR JSON, `monitor.env` | `/infroot/sse_monitor/` | Yes | Verified through upgrade to R6.3.406 |
+| SSE monitor script, FRR JSON, `monitor.env` | `/infroot/sse_monitor/` | Yes | Survives an upgrade to R6.3.406 |
 | SSE monitor launcher container | `sse_monitor` (definition in `/infroot/docker/`) | Yes | Restarted by Docker on boot; stays bound to the pre-upgrade image |
 | vhub static route | Kernel routing table (main + table 101) | **No** | Runtime-only; re-added by the SSE monitor |
 | SSE monitor log | `/var/log/sse_monitor.log` | **No** | On the root filesystem; starts fresh after upgrade |
@@ -451,18 +500,18 @@ This mapping is the most important for operations. It determines what survives a
 
 ## Hub Connection Static Route
 
-`nva_spoke.tf` no longer sets a `static_vnet_route` on `conn-nva-spoke`. The hub learns `0.0.0.0/0` from each gateway over BGP and passes it to the spokes through `internet_security_enabled = true` on the spoke connections (`vwan-lab/spokes.tf`). A static route accepts only one next hop, so the BGP-learned route is used to get ECMP across gateways.
+`nva_spoke.tf` no longer sets a `static_vnet_route` on `conn-nva-spoke`. The hub learns `0.0.0.0/0` from each gateway over BGP and passes it to the spokes through `internet_security_enabled = true` on the spoke connections (`azure-vwan-hub/spokes.tf`). A static route accepts only one next hop, so the BGP-learned route is used to get ECMP across gateways.
 
 ## Variable Flow
 
 ```
-Phase 1 (vwan-lab/)                                Phase 2 (vwan-lab-nva/)
+Phase 1 (azure-vwan-hub/)                                Phase 2 (netskope-bwan-gw/)
 variables.tf ──► locals.tf (local.spokes)           variables.tf ──► locals.tf (local.nvas, nva_interfaces, nva_bgp_peers)
    │                                                   │
    ├──► vwan.tf     RG, Virtual WAN, hub               ├──► nva_spoke.tf   VNet, subnets, hub connection (+60s delay)
    ├──► spokes.tf   VNets, subnets, hub connections    ├──► nsg.tf         public/private NSGs + subnet associations
    ├──► nsg.tf      per-spoke NSGs                     ├──► interfaces.tf  GE1 PIPs, GE1/GE2 NICs, NIC NSG associations
-   ├──► vm.tf       PIPs, NICs, test VMs               ├──► vhub_bgp.tf    hub BGP connection per gateway (GE2 IP)
+   ├──► vm.tf       NICs, test VMs (no PIPs)           ├──► vhub_bgp.tf    hub BGP connection per gateway (GE2 IP)
    └──► outputs.tf  virtual_hub_id, virtual_router_ips ├──► portal.tf      Netskope gateways, interfaces, IMDS route,
                       │                                │                   BGP peers, activation tokens
                       │  manual copy into tfvars       ├──► vm.tf          Marketplace agreement, VMs (cloud-init)
@@ -484,7 +533,7 @@ az vm run-command invoke \
   --scripts "docker exec infiot_spoke vtysh -c 'show bgp summary'"
 ```
 
-Healthy output shows two peers with AS 65515 (vhub router IPs `10.0.0.69`, `10.0.0.70`) in `Established` state with prefixes received, plus two iBGP peers (`169.254.0.x/400`).
+Healthy output shows two peers with AS 65515 (vhub router IPs `10.0.0.69`, `10.0.0.70`) in `Established` state with prefixes received, plus the two Netskope overlay peers (`169.254.0.x`, AS 400, so these sessions are iBGP).
 
 ### IPsec Tunnel Status
 
@@ -500,7 +549,7 @@ az vm run-command invoke \
   --scripts "docker exec infiot_spoke ikectl show sa"
 ```
 
-The SSE monitor counts lines with `ESTABLISHED` matching `@infiot.com`. A non-zero count means tunnels are up and the default route will be advertised. This is the only reliable tunnel health signal — see the false indicator note below.
+The SSE monitor counts lines with `ESTABLISHED` that do not match `@infiot.com` (`grep ESTABLISHED | grep -v "@infiot.com" | wc -l`), which leaves the data-plane tunnels. A non-zero count means tunnels are up and the default route will be advertised. This is the only reliable tunnel health signal — see the false indicator note below.
 
 **IKE log** (most detailed — includes IKE_INIT / IKE_AUTH exchange and failure reasons):
 
@@ -546,7 +595,14 @@ az vm run-command invoke \
   --scripts "docker exec infiot_spoke vtysh -c 'show ip bgp neighbors 10.0.0.69 advertised-routes'"
 ```
 
-Healthy output shows `0.0.0.0/0` with next-hop `0.0.0.0` and weight `32768`.
+Healthy output is the header line `Originating default network 0.0.0.0/0` with an empty table beneath it (FRR 6.0.3). With `default-originate` the default route is not listed as a row, so no next hop, weight or metric is shown.
+
+To see what the monitor has configured, use the same check as the monitor itself:
+
+```sh
+docker exec infiot_spoke vtysh -c 'show running-config' | grep default-originate    # one line per hub peer while advertised
+docker exec infiot_spoke vtysh -c 'show route-map set-med-peer'                     # deny 5 and permit 10
+```
 
 ### Other Useful Logs (inside `infiot_spoke`)
 

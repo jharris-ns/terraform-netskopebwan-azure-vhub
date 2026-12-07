@@ -7,39 +7,43 @@ This file gives Claude context about this project. Read it before making changes
 Tests that Netskope SD-WAN (BWAN) gateways, deployed as NVA VMs in an Azure Virtual WAN spoke, advertise `0.0.0.0/0` to the vWAN hub router via eBGP, and that the SSE monitor controls that advertisement based on IPsec tunnel health.
 
 Two-phase Terraform deployment:
-- **`vwan-lab/`** — Virtual WAN, one hub, two spoke VNets with test VMs (Phase 1)
-- **`vwan-lab-nva/`** — Netskope NVA spoke, gateway VMs, vhub BGP connection, FRR config, SSE monitor (Phase 2)
+- **`azure-vwan-hub/`** — Virtual WAN, one hub, two spoke VNets with test VMs (Phase 1)
+- **`netskope-bwan-gw/`** — Netskope NVA spoke, gateway VMs, vhub BGP connection, FRR config, SSE monitor (Phase 2)
 
-The repository root holds no Terraform code. The earlier root-level Azure Route Server deployment (`*.tf`, `example.tfvars`, `scripts/`) was removed on 2026-12-02 — do not run `terraform` from the root. Paths such as `scripts/...` in the docs are relative to `vwan-lab-nva/`.
+The repository root holds no Terraform code. The earlier root-level Azure Route Server deployment (`*.tf`, `example.tfvars`, `scripts/`) was removed on 2026-12-02 — do not run `terraform` from the root. Paths such as `scripts/...` in the docs are relative to `netskope-bwan-gw/`.
 
 ## Default-Route Control Mode — read before touching `run_command.tf` or `sse_monitor.sh`
 
-Two designs exist for advertising `0.0.0.0/0` to the vhub. The code on `master` was switched from the first to the second on 2026-12-02 to match the AWS repo (`terraform-netskopebwan-aws`). The change has not been applied or tested on a gateway yet.
+Released as **v1.0.0** (see [CHANGELOG.md](CHANGELOG.md)). The hub receives `0.0.0.0/0` only from `neighbor <peer> default-originate`, which the SSE monitor adds and removes. The table compares it with the earlier deny-5 design, which is kept only as a revert path.
 
-| | Previous: deny-5 withhold | Current: default-originate |
+| | Earlier: deny-5 withhold | Released: default-originate |
 |---|---|---|
 | Source of the default | Gateway's own kernel default, redistributed into BGP | `neighbor <peer> default-originate` on both hub peers |
-| `route-map set-med-peer` in `frrcmds-user.json` | `permit 10` (match default, set metric) **and** `deny 5` (match default) | `permit 10` (match default, set metric) only |
+| `route-map set-med-peer` in `frrcmds-user.json` | `permit 10` (match default, set metric) **and** `deny 5` (match default) | `permit 10` (match default, set metric) **and** `deny 5` (match default) |
 | Monitor, tunnels up | Removes `deny 5` (`no route-map set-med-peer deny 5`) | Adds `default-originate` (`router bgp` > `address-family ipv4 unicast`) |
 | Monitor, tunnels down | Re-adds `deny 5` | `no neighbor <peer> default-originate` |
-| `deny 5` | Persistent (in `frrcmds-user.json`) | Added by the monitor after each container start (`frrcmds-block-default-redistribute.json`) |
-| Monitor absent | No default advertised (fail-closed) | Redistributed default is advertised until `deny 5` is added, and stays advertised if the monitor never runs |
+| `deny 5` | Persistent (in `frrcmds-user.json`); the monitor removes and re-adds it | Persistent (in `frrcmds-user.json`) and never removed; the monitor also re-applies it after each container start as a safety net (`frrcmds-block-default-redistribute.json`) |
+| Monitor absent | No default advertised (fail-closed) | No default advertised (fail-closed): `deny 5` blocks the redistributed default and nothing adds `default-originate` |
 | Live state check | `deny_state()` reads `deny 5` | `originate_state()` reads `default-originate` on `BGP_PEER1`/`BGP_PEER2` |
-| Trigger values | `frr_policy = "fail-closed-v3"` | `frr_policy` and `frr_cmds = "default-originate-v1"` |
+| Trigger values | `frr_policy = "fail-closed-v3"` | `frr_policy = "default-originate-v2"`, `frr_cmds = "default-originate-v1"` |
 
-**Reference document for the previous design:** [docs/Default-route-control-vs-default-originate.pdf](docs/Default-route-control-vs-default-originate.pdf) (Justin Harris, 2 December 2026). It describes the previous configuration, why it was chosen over `default-originate`, and the test evidence (findings 4.1–4.5, covering the outbound filter, console upgrades, fail-closed behaviour and the minimum FRR file). Read it before reverting. The PDF is not tracked in git; commit it so the reference persists.
+**Both designs keep:** the `match ip address prefix-list default` on `permit 10` (known issue 6), `route-map advertise permit 10`, and the `/infroot/sse_monitor` launcher-container deployment.
 
-**Both designs keep:** the `match ip address prefix-list default` on `permit 10` (finding 4.1, known issue 6), `route-map advertise permit 10` (finding 4.4), and the `/infroot/sse_monitor` launcher-container deployment (finding 4.2).
+**Facts about the released design (FRR 6.0.3):**
+- `deny 5` does **not** block the originated default: FRR does not apply the outbound route-map to a `default-originate` route.
+- In `show ip bgp neighbors <hub-peer> advertised-routes`, the originated default appears as a header line (`Originating default network 0.0.0.0/0`), not a table row. The table below it is empty, so no metric is shown.
+- After a container restart no default is advertised until the monitor logs `SUCCESS: Route Advertised.`, typically 35–40 s later.
+- Tunnel count: `sse_tunnel_count` is `grep ESTABLISHED | grep -v "@infiot.com" | wc -l` (data-plane tunnels only; the `@infiot.com` associations are always present). It must stay a single number: `grep -cv … || echo 0` prints `0` twice when no tunnel is up and breaks the `-eq 0` test, so the retract branch never runs.
+- A console upgrade needs no Terraform run. The launcher stays bound to the pre-upgrade image until the monitor is re-deployed.
+- Limitations: this configuration does not control the MED on the originated default, and spoke behaviour while no gateway advertises a default is outside this project.
 
-**Not yet tested with the current design (PDF section 5):** `default-originate` on FRR 6.0.3; whether it bypasses the outbound route-map so that `deny 5` does not block it; the MED on the originated default (it may no longer be 10); a real tunnel-down event. After applying, check `show ip bgp neighbors <hub-peer> advertised-routes` (expect only `0.0.0.0/0`) and `show route-map set-med-peer` (expect `deny 5`).
+**To revert to the earlier design:**
 
-**To revert to the previous design:**
-
-1. Restore the two files from the last commit before the change: `git checkout HEAD -- vwan-lab-nva/run_command.tf vwan-lab-nva/scripts/sse_monitor.sh`. If the change has since been committed, check out the parent of that commit instead. The previous versions also exist in commit `e8302c0` (last commit that touched `run_command.tf`).
-2. Run `terraform apply -var-file=terraform.tfvars` in `vwan-lab-nva/`. The restored trigger values (`frr_policy = "fail-closed-v3"`, no `frr_cmds`) differ from state, so both `null_resource.bgp_config` and `null_resource.sse_monitor` re-run on every gateway. Expect a BGP flap of 2–3 minutes per gateway.
+1. Restore `netskope-bwan-gw/run_command.tf` and `netskope-bwan-gw/scripts/sse_monitor.sh` from commit `e8302c0` (the files were then under `vwan-lab-nva/`).
+2. Run `terraform apply -var-file=terraform.tfvars` in `netskope-bwan-gw/`. The restored trigger values (`frr_policy = "fail-closed-v3"`, no `frr_cmds`) differ from state, so both `null_resource.bgp_config` and `null_resource.sse_monitor` re-run on every gateway. Expect a BGP flap of 2–3 minutes per gateway.
 3. Confirm `show route-map set-med-peer` shows `deny 5` and that the monitor log shows "SUCCESS: Route Advertised".
 
-Status of the other docs: `README.md`, `docs/ARCHITECTURE.md`, `docs/DEVOPS_NOTES.md` and `docs/TROUBLESHOOTING.md` still describe the previous design (including "`default-originate` is not used") until they are updated.
+**Local-only files:** the test plan (`docs/TEST_DEFAULT_ROUTE.md`), `docs/verification/` and `docs/*_results.txt` are gitignored and are not part of the release. Do not reference them from the docs.
 
 ## Documentation
 
@@ -47,7 +51,6 @@ Always check the relevant doc before making changes in that area.
 
 | Doc | When to read it |
 |---|---|
-| [docs/Default-route-control-vs-default-originate.pdf](docs/Default-route-control-vs-default-originate.pdf) | Describes the previous deny-5 default-route design, its test evidence and the reasons against plain `default-originate`; use it to revert |
 | [README.md](README.md) | Overview, quick start, architecture diagram, known issues |
 | [docs/QUICKSTART.md](docs/QUICKSTART.md) | Shortest path to a working deployment with expected outputs; 45 min end-to-end |
 | [docs/DEPLOYMENT_GUIDE.md](docs/DEPLOYMENT_GUIDE.md) | Step-by-step with explanations — full variable reference, authentication, scaling, destruction |
@@ -57,9 +60,9 @@ Always check the relevant doc before making changes in that area.
 | [docs/RBAC_PERMISSIONS.md](docs/RBAC_PERMISSIONS.md) | Azure roles, Marketplace terms, CI/CD runner requirements |
 | [docs/STATE_MANAGEMENT.md](docs/STATE_MANAGEMENT.md) | What Terraform state is, Azure Blob Storage backend setup, one state key per workspace |
 | [docs/DEVOPS_NOTES.md](docs/DEVOPS_NOTES.md) | Terraform code internals — patterns, provider design, Run Command and SSE monitor implementation |
-| [CHANGELOG.md](CHANGELOG.md) | Dated fixes and findings |
+| [CHANGELOG.md](CHANGELOG.md) | Release notes and known limitations |
 
-## File Map — `vwan-lab-nva/` (Phase 2, the active workspace)
+## File Map — `netskope-bwan-gw/` (Phase 2, the active workspace)
 
 | File | Purpose |
 |---|---|
@@ -107,7 +110,7 @@ The Netskope BWAN Marketplace image is Generation 1. Gen2-only VM sizes (e.g. `S
 az vm list-skus --location westeurope --size Standard_DS11 --zone true -o table
 ```
 
-Zone capacity is subscription-specific. The gateway VMs are currently created without an availability zone (`zones` is null on the running VMs, checked 2026-11-25); the GE1 public IPs are zone-redundant. Always verify capacity before changing the VM size or adding a zone.
+Zone capacity is subscription-specific. The gateway VMs are currently created without an availability zone; the GE1 public IPs are zone-redundant. Always verify capacity before changing the VM size or adding a zone.
 
 ### 3. The `plan {}` block is always required in `vm.tf`
 
@@ -127,7 +130,7 @@ The `route-map set-med-peer permit 10` clause in the FRR config JSON must includ
 
 ### 7. Phase 1 outputs are manually copied into Phase 2 `terraform.tfvars`
 
-No remote state link between workspaces. If the hub is redeployed, re-run `terraform output` in `vwan-lab/` and update `vwan-lab-nva/terraform.tfvars`.
+No remote state link between workspaces. If the hub is redeployed, re-run `terraform output` in `azure-vwan-hub/` and update `netskope-bwan-gw/terraform.tfvars`.
 
 ### 8. Secrets use single quotes in zsh
 
@@ -140,7 +143,7 @@ export TF_VAR_admin_password='Netsk0pe!2024'
 
 The `azurerm`, `null`, `time`, and `netskopebwan` providers communicate via Unix sockets. Run `terraform` outside any sandbox that restricts socket creation.
 
-## Key Variables (`vwan-lab-nva/terraform.tfvars`)
+## Key Variables (`netskope-bwan-gw/terraform.tfvars`)
 
 ```hcl
 # Phase 1 outputs
